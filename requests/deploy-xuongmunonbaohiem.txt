@@ -1,2 +1,2 @@
-Blue Sea customer starter CTAs and resizable chat panel
-source=f659c399ab929588f47bd425369564d0ca7c3dbc
+Fix descriptive Zalo link text in site footer
+source=85877afd98916c0e731b4594dec34ad3b5acc2dc

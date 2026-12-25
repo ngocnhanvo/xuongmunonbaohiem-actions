@@ -27,7 +27,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: ngocnhanvo/xuongmunonbaohiem-php
-          ref: d2cd9ce915cc295dd312521abb6b405150b5d79f
+          ref: 7042eb9e294cf37200a8564cf87da135cd91c713
           token: ${{ secrets.SOURCE_REPO_PAT }}
           path: source
           persist-credentials: false
@@ -35,7 +35,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git -C source rev-parse HEAD)" = "d2cd9ce915cc295dd312521abb6b405150b5d79f"
+          test "$(git -C source rev-parse HEAD)" = "7042eb9e294cf37200a8564cf87da135cd91c713"
           if ! php -r 'exit(class_exists("SQLite3") ? 0 : 1);'; then sudo apt-get update -qq; sudo apt-get install -y -qq php-sqlite3; fi
           if ! php -r 'exit(class_exists("mysqli") ? 0 : 1);'; then sudo apt-get update -qq; sudo apt-get install -y -qq php-mysql; fi
           cd source
@@ -65,7 +65,7 @@ jobs:
           if len(urls)!=1: raise SystemExit('WC_URL missing or duplicated')
           p=urllib.parse.urlsplit(urls[0])
           if p.scheme!='https' or p.hostname!=wp_host or p.username or p.password or p.port not in (None,443) or p.path not in ('','/') or p.query or p.fragment: raise SystemExit('Configured WordPress host differs from requested project')
-          files=["bluesea-agent-public-settings.php","bluesea-agent-conversations.php","esc-agent.php"]
+          files=["esc-agent/src/Core/BlueSeaAgentSettings.php"]
           root=pathlib.Path('source/wp-content/mu-plugins')
           target='/domains/'+wp_host+'/public_html/wp-content/mu-plugins'
           server=os.environ['FTP_SERVER'].strip()

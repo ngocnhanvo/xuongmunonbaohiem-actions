@@ -1,3 +1,2 @@
-ESC AI Blue Sea production branding
-source=cb3a46483e59c22bb826c7e5d38e43620ef0fd45
-retry=verified test fixture
+Blue Sea chat skeleton, multiline input and guarded SSE
+source=6785fbddbf20554fae002ccb4dc95a8c21f71a13

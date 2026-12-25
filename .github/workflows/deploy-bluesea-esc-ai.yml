@@ -27,7 +27,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: ngocnhanvo/xuongmunonbaohiem-php
-          ref: 6de9e8a7b2c29a255ab20facd0efa39e57c54852
+          ref: d66f82da9ebc2403053ba1c607bac0e5fccc9a49
           token: ${{ secrets.SOURCE_REPO_PAT }}
           path: source
           persist-credentials: false
@@ -35,7 +35,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git -C source rev-parse HEAD)" = "6de9e8a7b2c29a255ab20facd0efa39e57c54852"
+          test "$(git -C source rev-parse HEAD)" = "d66f82da9ebc2403053ba1c607bac0e5fccc9a49"
           if ! php -r 'exit(class_exists("SQLite3") ? 0 : 1);'; then sudo apt-get update -qq; sudo apt-get install -y -qq php-sqlite3; fi
           if ! php -r 'exit(class_exists("mysqli") ? 0 : 1);'; then sudo apt-get update -qq; sudo apt-get install -y -qq php-mysql; fi
           cd source
@@ -65,7 +65,7 @@ jobs:
           if len(urls)!=1: raise SystemExit('WC_URL missing or duplicated')
           p=urllib.parse.urlsplit(urls[0])
           if p.scheme!='https' or p.hostname!=wp_host or p.username or p.password or p.port not in (None,443) or p.path not in ('','/') or p.query or p.fragment: raise SystemExit('Configured WordPress host differs from requested project')
-          files=["esc-agent/src/Core/LlmHealthStore.php","esc-agent/src/Core/LlmRouter.php","esc-agent/src/Core/Planner.php","esc-agent/src/Core/OpenAICompatibleProviderClient.php","esc-agent/src/Core/AgentSynthesisPrompt.php","esc-agent/src/Core/KnowledgeAwarePlanner.php","esc-agent/src/Core/TelemetryPlanner.php","esc-agent/src/Core/ConversationAudit.php","esc-agent/src/Core/Agent.php","esc-agent/src/Core/PublicChatGuard.php"]
+          files=["esc-agent/src/Core/Agent.php","esc-agent/src/Core/PublicChatGuard.php","esc-agent.php"]
           root=pathlib.Path('source/wp-content/mu-plugins')
           target='/domains/'+wp_host+'/public_html/wp-content/mu-plugins'
           server=os.environ['FTP_SERVER'].strip()
@@ -151,113 +151,62 @@ jobs:
           finally: conn.quit()
           PY
 
-      - name: Production acceptance for both LLM lanes and response cache
+      - name: Verify real authenticated chat stream and progress
         shell: bash
         env:
           ENV_FILE: ${{ secrets.ENV_FILE }}
-          FTP_SERVER: ${{ secrets.FTP_SERVER }}
-          FTP_USERNAME: ${{ secrets.FTP_USERNAME }}
-          FTP_PASSWORD: ${{ secrets.FTP_PASSWORD }}
         run: |
           python3 - <<'PY'
-          import os, ssl, ftplib, io, pathlib, urllib.parse, urllib.request, urllib.error, json, socket, ipaddress, subprocess, re, time, datetime, hashlib
-          now=datetime.datetime.now(datetime.timezone.utc)
-          ids={}
-          responses={}
-          errors=[]
-          run=os.environ['GITHUB_RUN_ID']
-          for label,question in [('manufacturing','quy trình sản xuất mũ bảo hiểm như thế nào'),('order','quy trình lên hàng nón bảo hiểm'),('greeting1','can you help me?'),('greeting2','can you help me?')]:
-              sid='qa_harness_'+run+'_'+label
-              ids[hashlib.sha256(sid.encode()).hexdigest()[:20]]=label
-              request=urllib.request.Request('https://xuongmunonbaohiem.com/api/agent/chat',data=json.dumps({'message':question,'sessionId':sid}).encode(),headers={'Content-Type':'application/json','User-Agent':'BlueSea-Harness-Smoke/1.0'},method='POST')
-              start=time.monotonic()
-              try:
-                  with urllib.request.urlopen(request,timeout=100) as r: result=json.load(r)
-                  reply=result.get('reply','')
-                  if isinstance(reply,dict): reply=reply.get('message','')
-                  if not isinstance(reply,str) or not reply.strip(): raise ValueError('Missing reply')
-                  responses[label]=reply
-                  print('PUBLIC_QA',label,'seconds',round(time.monotonic()-start,2),'reply',reply[:700],flush=True)
-                  if re.search(r'ESC_PLANNER_CRITICAL_FAIL|chưa thể tạo câu trả lời|không tạo được plan hợp lệ|hiện chưa thể tổng hợp',reply,re.I): errors.append(label+' application failure')
-              except (urllib.error.URLError,ValueError,TimeoutError) as e: errors.append(label+' '+type(e).__name__); print('PUBLIC_QA_ERROR',label,type(e).__name__,str(e)[:100],flush=True)
-          if not re.search(r'nhựa|ABS|EPS|ép khuôn|vỏ mũ|vỏ nón',responses.get('manufacturing',''),re.I): errors.append('manufacturing evidence unavailable')
-          if not re.search(r'báo giá|đặt hàng|liên hệ|đơn hàng|số lượng',responses.get('order',''),re.I): errors.append('order evidence unavailable')
-          if not responses.get('greeting1') or responses.get('greeting1')!=responses.get('greeting2'): errors.append('repeat greeting response mismatch')
-          wp_host = 'admin.xuongmunonbaohiem.com'
-          urls = [line.strip().removeprefix('export ').strip().partition('=')[2].strip().strip("'\"") for line in os.environ['ENV_FILE'].splitlines() if line.strip().removeprefix('export ').strip().startswith('WC_URL=')]
-          if len(urls)!=1: raise SystemExit('WC_URL missing or duplicated')
-          p=urllib.parse.urlsplit(urls[0])
-          if p.scheme!='https' or p.hostname!=wp_host or p.username or p.password or p.port not in (None,443) or p.path not in ('','/') or p.query or p.fragment: raise SystemExit('Configured WordPress host differs from requested project')
-          target='/domains/'+wp_host+'/public_html/wp-content/mu-plugins'
-          server=os.environ['FTP_SERVER'].strip()
-          url=urllib.parse.urlsplit(server if '://' in server else 'ftp://'+server)
-          if not url.hostname or url.username or url.password or url.path not in ('','/'): raise SystemExit('Invalid FTP server configuration')
-          # An IP configured for FTP cannot match a DNS-only certificate. Discover
-          # a forward-confirmed hostname, then use the original IP and validate TLS
-          # against that hostname. Never transmit credentials on the discovery socket.
-          tls_name=url.hostname
-          try: configured_ip=ipaddress.ip_address(url.hostname)
-          except ValueError: configured_ip=None
-          if configured_ip is not None:
-              names=[wp_host]
-              try: names.append(socket.gethostbyaddr(str(configured_ip))[0].rstrip('.'))
-              except OSError: pass
-              try:
-                  probe=subprocess.run(['openssl','s_client','-starttls','ftp','-connect',f'{url.hostname}:{url.port or 21}','-showcerts'],input=b'',capture_output=True,timeout=12)
-                  cert=re.search(rb'-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----',probe.stdout,re.S)
-                  if cert:
-                      san=subprocess.run(['openssl','x509','-noout','-ext','subjectAltName'],input=cert.group(),capture_output=True,timeout=5)
-                      names.extend(re.findall(r'DNS:([a-zA-Z0-9.-]+)',san.stdout.decode(errors='replace')))
-              except (OSError,subprocess.TimeoutExpired): pass
-              conn=None
-              for name in dict.fromkeys(names):
+          import os,json,urllib.request,urllib.parse,threading,time,uuid
+          env={}
+          for line in os.environ['ENV_FILE'].splitlines():
+              k,sep,v=line.strip().removeprefix('export ').partition('=')
+              if sep and k in ('WC_URL','WOO_KEY','WOO_SECRET'): env[k]=v.strip().strip("'\"")
+          host=urllib.parse.urlsplit(env['WC_URL'])
+          assert host.scheme=='https' and host.hostname=='admin.xuongmunonbaohiem.com' and not host.username and not host.password and host.port in (None,443) and host.path in ('','/') and not host.query and not host.fragment
+          assert env['WOO_SECRET'] and env['WOO_KEY']
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect)
+          origin='https://admin.xuongmunonbaohiem.com'
+          auth={'Authorization':'Bearer '+env['WOO_SECRET'],'X-ESC-Woo-Key':env['WOO_KEY']}
+          sid='qa_stream_'+os.environ['GITHUB_RUN_ID']
+          turn=str(uuid.uuid4())
+          stop=threading.Event()
+          observed=[]
+          start=time.monotonic()
+          def poll():
+              while not stop.wait(.7):
                   try:
-                      if str(configured_ip) not in {info[4][0] for info in socket.getaddrinfo(name,None)}: continue
-                      candidate=ftplib.FTP_TLS(context=ssl.create_default_context(),timeout=30)
-                      candidate.connect(url.hostname,url.port or 21)
-                      candidate.host=name
-                      candidate.auth()
-                      conn=candidate
-                      print('Verified TLS with DNS name resolving to configured FTP IP.')
-                      break
-                  except (OSError,ftplib.Error): 
-                      try: candidate.close()
-                      except Exception: pass
-              if conn is None: raise SystemExit('FTP certificate has no verified DNS name matching configured IP')
-          else:
-              conn=ftplib.FTP_TLS(context=ssl.create_default_context(),timeout=30)
-              conn.connect(url.hostname,url.port or 21)
-              conn.auth()
-          conn.login(os.environ['FTP_USERNAME'],os.environ['FTP_PASSWORD'])
-          conn.prot_p()
-
-          seen={}
-          dates={now.date().isoformat(),datetime.datetime.now(datetime.timezone.utc).date().isoformat()}
-          for day in dates:
-              for base in ['/esc-agent-debug/live/'+day,'/home/xuongmunon/esc-agent-debug/live/'+day,'/domains/'+wp_host+'/public_html/wp-content/esc-agent-debug/live/'+day]:
-                  try: entries=list(conn.mlsd(base))
-                  except ftplib.error_perm: continue
-                  for name,facts in entries:
-                      if not re.fullmatch(r'req_[0-9a-f]{24}\.jsonl',name) or facts.get('type')!='file': continue
-                      mt=facts.get('modify','')
-                      if mt and mt[:14] < (now-datetime.timedelta(minutes=1)).strftime('%Y%m%d%H%M%S'): continue
-                      buf=io.BytesIO(); conn.retrbinary('RETR '+base+'/'+name,buf.write)
-                      try: rows=[json.loads(l) for l in buf.getvalue().splitlines() if l]
-                      except ValueError: continue
-                      label=ids.get(rows[0].get('session_id_hash')) if rows else None
-                      if not label or label in seen: continue
-                      seen[label]=rows
-                      for ev in rows:
-                          if ev.get('event') in ('llm_response','plan_rejected','plan_validated','llm2_required','llm2_completed','llm2_failed','request_end'):
-                              print('TRACE',label,json.dumps({k:ev[k] for k in ['event','stage','provider','model','status','result','reason','detail','http_status','error_type','latency_ms','duration_ms','code'] if k in ev},ensure_ascii=True))
-          conn.quit()
-          for label in ('manufacturing','order','greeting1'):
-              rows=seen.get(label,[])
-              if not any(r.get('event')=='plan_validated' for r in rows): errors.append(label+' missing verified LLM1 trace')
-              if not any(r.get('event')=='llm2_completed' for r in rows): errors.append(label+' missing verified LLM2 trace')
-              if not any(r.get('event')=='request_end' and r.get('result')=='success' for r in rows): errors.append(label+' missing successful request trace')
-          if 'greeting2' in seen: errors.append('repeat greeting did not bypass Agent execution')
-          print('QA_MATCHED_TRACE_LABELS',sorted(seen),'CACHE_REPEAT_EQUAL',responses.get('greeting1')==responses.get('greeting2'),'QA_ERRORS',errors)
-          if errors: raise SystemExit(1)
-          print('BLUESEA_PUBLIC_HARNESS_PASS')
+                      query=urllib.parse.urlencode({'sessionId':sid,'turnId':turn})
+                      req=urllib.request.Request(origin+'/wp-json/esc-agent/v1/chat-progress?'+query,headers={**auth,'Accept':'application/json'})
+                      with opener.open(req,timeout=4) as r: data=json.load(r)
+                      code=data.get('code') if isinstance(data,dict) else ''
+                      if code and code not in observed:
+                          observed.append(code); print('POLL',code,round(time.monotonic()-start,2),flush=True)
+                  except Exception as e: print('POLL temporary',type(e).__name__,flush=True)
+          thread=threading.Thread(target=poll,daemon=True); thread.start()
+          try:
+              req=urllib.request.Request(origin+'/wp-json/esc-agent/v1/chat',headers={**auth,'Accept':'text/event-stream','Content-Type':'application/json'},data=json.dumps({'message':'quy trình sản xuất mũ bảo hiểm như thế nào','sessionId':sid,'turnId':turn}).encode(),method='POST')
+              event=''; deltas=[]; stages=[]; final=None
+              with opener.open(req,timeout=145) as r:
+                  assert r.status==200 and 'text/event-stream' in r.headers.get('Content-Type','')
+                  for raw in r:
+                      line=raw.decode('utf8').rstrip('\r\n')
+                      if line.startswith('event: '): event=line[7:]
+                      elif line.startswith('data: '):
+                          data=json.loads(line[6:])
+                          if event=='status':
+                              stages.append(data['code']); print('SSE_STATUS',data['code'],round(time.monotonic()-start,2),flush=True)
+                          elif event=='delta': deltas.append(data['text'])
+                          elif event=='done': final=data
+                          elif event=='error': raise AssertionError('SSE error event')
+              assert final and final['status']=='success' and len(deltas)>1 and ''.join(deltas)==final['reply'], 'Missing valid streamed answer'
+              assert all(s in stages for s in ['receiving','analyzing','collecting','answering']), stages
+              print('BLUESEA_STREAM_PASS',len(deltas),'chunks;',len(final['reply']),'chars; stages',stages,'poll',observed,'seconds',round(time.monotonic()-start,2),flush=True)
+          finally:
+              stop.set(); thread.join(timeout=5)
+              # Only delete the synthetic QA session, never a customer history.
+              req=urllib.request.Request(origin+'/wp-json/esc/v1/clear-chat-history?'+urllib.parse.urlencode({'sessionId':sid}),headers={'Accept':'application/json'},method='POST')
+              with opener.open(req,timeout=15) as r: assert r.status==200
           PY

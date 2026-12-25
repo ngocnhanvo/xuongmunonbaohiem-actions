@@ -1,20 +1,275 @@
-name: Blue Sea Cloudflare planner contract QA
+name: Blue Sea Cloudflare planner - scoped release and acceptance
 on:
   push:
     branches: [main]
     paths: [".github/workflows/blue-sea-cloudflare-planner-qa.yml"]
+  workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: blue-sea-agent-intelligence
+  cancel-in-progress: false
 jobs:
-  test:
+  release:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
+    services:
+      guarddb:
+        image: mariadb:11
+        env:
+          MARIADB_ROOT_PASSWORD: fixture-root
+          MARIADB_DATABASE: guardtest
+          MARIADB_USER: guard
+          MARIADB_PASSWORD: guardtest
+        ports: ["3306:3306"]
+        options: --health-cmd="healthcheck.sh --connect --innodb_initialized" --health-interval=5s --health-timeout=3s --health-retries=15
     steps:
       - uses: actions/checkout@v4
         with:
           repository: ngocnhanvo/xuongmunonbaohiem-php
-          ref: e9af4d2cc20c6f3c312f683652ee839bf6de48e3
+          ref: 8029800e555e79683d99af832c7c27b688c10dc4
           token: ${{ secrets.SOURCE_REPO_PAT }}
+          path: source
           persist-credentials: false
-      - name: Regression against existing implementation
-        run: php wp-content/mu-plugins/esc-agent/tests/cloudflare-planner-wire.php
+      - name: Validate source and Agent regression suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C source rev-parse HEAD)" = "8029800e555e79683d99af832c7c27b688c10dc4"
+          if ! php -r 'exit(class_exists("SQLite3") ? 0 : 1);'; then sudo apt-get update -qq; sudo apt-get install -y -qq php-sqlite3; fi
+          if ! php -r 'exit(class_exists("mysqli") ? 0 : 1);'; then sudo apt-get update -qq; sudo apt-get install -y -qq php-mysql; fi
+          cd source
+          d=wp-content/mu-plugins
+          for file in esc-agent/src/Core/PublicChatGuard.php esc-agent/src/Core/BlueSeaAgentSettings.php esc-agent/src/Core/LlmProviderConfig.php esc-agent/src/Core/OpenAICompatibleProviderClient.php esc-agent/src/Core/RagIndex.php esc-agent/src/Core/ConversationAudit.php esc-agent/src/Core/Planner.php esc-agent/src/Core/AgentSynthesisPrompt.php esc-agent/src/Core/TelemetryPlanner.php esc-agent/src/Core/Context.php esc-agent/src/Core/Agent.php esc-agent/src/Core/KnowledgeAwarePlanner.php esc-agent/src/Core/LlmHealthStore.php esc-agent/src/Core/LlmRouter.php esc-agent.php bluesea-ai-key-vault.php bluesea-ai-llm-manager.php bluesea-ai-admin-runtime.php bluesea-ai-menu-compat.php bluesea-agent-public-settings.php bluesea-agent-conversations.php esc-ai-admin-agent.php esc-ai-connector.php esc-zz-agent-rag.php; do php -l "$d/$file"; done
+          for test in cloudflare-planner-wire bluesea-harness-schema bluesea-harness-llm2 bluesea-harness-sticky conversation-memory context-window llm-first-all-intents planner planner-synthesis-context product-preplanner-routing quote-yes-no-evidence product-category-feature-routing company-fact-preplanner-routing contact-quote knowledge-index knowledge-search llm-provider-config llm-health-router llm-provider-clients llm-telemetry planner-repair-feedback manufacturing-order-distinction product-construction-knowledge article-knowledge-retriever llm-cloudflare-priority bluesea-esc-ai-settings; do php "$d/esc-agent/tests/$test.php"; done
+          node --test tests/agent-regression/*.test.mjs
+          guard="$d/esc-agent/tests/bluesea-public-chat-guard.php"
+          php "$guard" prepare
+          php "$guard" sequential
+          php "$guard" prepare
+          seq 1 20 | xargs -P20 -I{} php "$guard" concurrent {}
+          php "$guard" verify
+          php "$d/esc-agent/tests/bluesea-guard-admin-bootstrap.php"
+      - name: Scoped TLS release, readback and rollback on failure
+        shell: bash
+        env:
+          ENV_FILE: ${{ secrets.ENV_FILE }}
+          FTP_SERVER: ${{ secrets.FTP_SERVER }}
+          FTP_USERNAME: ${{ secrets.FTP_USERNAME }}
+          FTP_PASSWORD: ${{ secrets.FTP_PASSWORD }}
+        run: |
+          python3 - <<'PY'
+          import os, ssl, ftplib, io, pathlib, urllib.parse, urllib.request, json, socket, ipaddress, subprocess, re
+          wp_host = 'admin.xuongmunonbaohiem.com'
+          urls = [line.strip().removeprefix('export ').strip().partition('=')[2].strip().strip("'\"") for line in os.environ['ENV_FILE'].splitlines() if line.strip().removeprefix('export ').strip().startswith('WC_URL=')]
+          if len(urls)!=1: raise SystemExit('WC_URL missing or duplicated')
+          p=urllib.parse.urlsplit(urls[0])
+          if p.scheme!='https' or p.hostname!=wp_host or p.username or p.password or p.port not in (None,443) or p.path not in ('','/') or p.query or p.fragment: raise SystemExit('Configured WordPress host differs from requested project')
+          files=["esc-agent/src/Core/OpenAICompatibleProviderClient.php","esc-agent/src/Core/TelemetryPlanner.php"]
+          root=pathlib.Path('source/wp-content/mu-plugins')
+          target='/domains/'+wp_host+'/public_html/wp-content/mu-plugins'
+          server=os.environ['FTP_SERVER'].strip()
+          url=urllib.parse.urlsplit(server if '://' in server else 'ftp://'+server)
+          if not url.hostname or url.username or url.password or url.path not in ('','/'): raise SystemExit('Invalid FTP server configuration')
+          # An IP configured for FTP cannot match a DNS-only certificate. Discover
+          # a forward-confirmed hostname, then use the original IP and validate TLS
+          # against that hostname. Never transmit credentials on the discovery socket.
+          tls_name=url.hostname
+          try: configured_ip=ipaddress.ip_address(url.hostname)
+          except ValueError: configured_ip=None
+          if configured_ip is not None:
+              names=[wp_host]
+              try: names.append(socket.gethostbyaddr(str(configured_ip))[0].rstrip('.'))
+              except OSError: pass
+              try:
+                  probe=subprocess.run(['openssl','s_client','-starttls','ftp','-connect',f'{url.hostname}:{url.port or 21}','-showcerts'],input=b'',capture_output=True,timeout=12)
+                  cert=re.search(rb'-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----',probe.stdout,re.S)
+                  if cert:
+                      san=subprocess.run(['openssl','x509','-noout','-ext','subjectAltName'],input=cert.group(),capture_output=True,timeout=5)
+                      names.extend(re.findall(r'DNS:([a-zA-Z0-9.-]+)',san.stdout.decode(errors='replace')))
+              except (OSError,subprocess.TimeoutExpired): pass
+              conn=None
+              for name in dict.fromkeys(names):
+                  try:
+                      if str(configured_ip) not in {info[4][0] for info in socket.getaddrinfo(name,None)}: continue
+                      candidate=ftplib.FTP_TLS(context=ssl.create_default_context(),timeout=30)
+                      candidate.connect(url.hostname,url.port or 21)
+                      candidate.host=name
+                      candidate.auth()
+                      conn=candidate
+                      print('Verified TLS with DNS name resolving to configured FTP IP.')
+                      break
+                  except (OSError,ftplib.Error): 
+                      try: candidate.close()
+                      except Exception: pass
+              if conn is None: raise SystemExit('FTP certificate has no verified DNS name matching configured IP')
+          else:
+              conn=ftplib.FTP_TLS(context=ssl.create_default_context(),timeout=30)
+              conn.connect(url.hostname,url.port or 21)
+              conn.auth()
+          conn.login(os.environ['FTP_USERNAME'],os.environ['FTP_PASSWORD'])
+          conn.prot_p(); conn.cwd(target)
+          def read(name):
+              b=io.BytesIO()
+              try: conn.retrbinary('RETR '+name,b.write)
+              except ftplib.error_perm as e:
+                  if str(e).startswith('550'): return None
+                  raise
+              return b.getvalue()
+          def write(name,data):
+              tmp=name+'.esc-ai-release-'+os.environ['GITHUB_RUN_ID']+'.tmp'
+              conn.storbinary('STOR '+tmp,io.BytesIO(data))
+              if read(tmp)!=data: raise RuntimeError('Temporary readback mismatch: '+name)
+              conn.rename(tmp,name)
+              if read(name)!=data: raise RuntimeError('Remote readback mismatch: '+name)
+          originals={f:read(f) for f in files}
+          # Existing core files must be backed up before any write. New files may be absent.
+          for f in files:
+              if not originals[f]: raise RuntimeError('Existing runtime not found: '+f)
+          changed=[]
+          try:
+              for f in files:
+                  data=(root/f).read_bytes()
+                  if originals[f]!=data:
+                      changed.append(f); write(f,data)
+                  print('Verified:',f)
+              for path in ['/wp-json/','/wp-json/esc-agent/v1/public-branding']:
+                  with urllib.request.urlopen('https://'+wp_host+path,timeout=30) as r:
+                      assert r.status==200
+                      parsed=json.load(r)
+                      assert isinstance(parsed,dict)
+              print('WordPress REST and local public branding passed.')
+          except BaseException:
+              print('Release failed; restoring changed files.')
+              for f in reversed(changed):
+                  try:
+                      if originals[f] is not None: write(f,originals[f])
+                      else:
+                          if read(f) is not None: conn.delete(f)
+                  except Exception: print('ROLLBACK NEEDS REVIEW:',f)
+              raise
+          finally: conn.quit()
+          PY
+
+      - name: Public chatbot acceptance and trace verification
+        shell: bash
+        env:
+          ENV_FILE: ${{ secrets.ENV_FILE }}
+          FTP_SERVER: ${{ secrets.FTP_SERVER }}
+          FTP_USERNAME: ${{ secrets.FTP_USERNAME }}
+          FTP_PASSWORD: ${{ secrets.FTP_PASSWORD }}
+        run: |
+          python3 - <<'PY'
+          import os, json, time, urllib.request, urllib.error, urllib.parse, datetime, hashlib
+          start=datetime.datetime.now(datetime.timezone.utc)
+          run=os.environ['GITHUB_RUN_ID']
+          ids={}
+          errors=[]
+          origin='https://xuongmunonbaohiem.com'
+          for label,question,expect in [
+              ('cta','Tôi muốn liên hệ Blue Sea để được tư vấn chọn mũ bảo hiểm phù hợp.','liên hệ|tư vấn|hotline|điện thoại'),
+              ('manufacturing','Blue Sea thực hiện các công đoạn chế tạo mũ bảo hiểm tại xưởng như thế nào?','nhựa|ABS|EPS|ép khuôn|vỏ mũ|vỏ nón|sơn|lắp ráp'),
+              ('greeting','Xin chào Blue Sea, bạn có thể hỗ trợ tôi không?','chào|hỗ trợ|giúp|tư vấn')
+          ]:
+              sid='qa_planner_'+run+'_'+label
+              ids[hashlib.sha256(sid.encode()).hexdigest()[:20]]=label
+              req=urllib.request.Request(origin+'/api/agent/chat',data=json.dumps({'message':question,'sessionId':sid}).encode(),headers={'Content-Type':'application/json','User-Agent':'BlueSea-Planner-Regression/1.0'},method='POST')
+              t=time.monotonic()
+              try:
+                  with urllib.request.urlopen(req,timeout=100) as response: data=json.load(response)
+                  reply=data.get('reply','')
+                  if isinstance(reply,dict): reply=reply.get('message','')
+                  import re
+                  ok=isinstance(reply,str) and bool(re.search(expect,reply,re.I)) and not re.search(r'Hệ thống đang gặp sự cố|chưa thể tạo câu trả lời|hiện chưa thể tổng hợp|không tạo được plan hợp lệ',reply,re.I) and data.get('status')!='error'
+                  print('PUBLIC_QA',label,'PASS' if ok else 'FAIL','seconds',round(time.monotonic()-t,2),'reply_chars',len(reply) if isinstance(reply,str) else 0,flush=True)
+                  if not ok: errors.append(label+' application failed')
+              except (urllib.error.URLError,ValueError,TimeoutError) as e:
+                  errors.append(label+' '+type(e).__name__); print('PUBLIC_QA',label,'FAIL',type(e).__name__,flush=True)
+          import os, ssl, ftplib, io, pathlib, urllib.parse, urllib.request, urllib.error, json, socket, ipaddress, subprocess, re, datetime, time, hashlib
+          wp_host = 'admin.xuongmunonbaohiem.com'
+          urls = [line.strip().removeprefix('export ').strip().partition('=')[2].strip().strip("'\"") for line in os.environ['ENV_FILE'].splitlines() if line.strip().removeprefix('export ').strip().startswith('WC_URL=')]
+          if len(urls)!=1: raise SystemExit('WC_URL missing or duplicated')
+          p=urllib.parse.urlsplit(urls[0])
+          if p.scheme!='https' or p.hostname!=wp_host or p.username or p.password or p.port not in (None,443) or p.path not in ('','/') or p.query or p.fragment: raise SystemExit('Configured WordPress host differs from requested project')
+          server=os.environ['FTP_SERVER'].strip()
+          url=urllib.parse.urlsplit(server if '://' in server else 'ftp://'+server)
+          if not url.hostname or url.username or url.password or url.path not in ('','/'): raise SystemExit('Invalid FTP server configuration')
+          # An IP configured for FTP cannot match a DNS-only certificate. Discover
+          # a forward-confirmed hostname, then use the original IP and validate TLS
+          # against that hostname. Never transmit credentials on the discovery socket.
+          tls_name=url.hostname
+          try: configured_ip=ipaddress.ip_address(url.hostname)
+          except ValueError: configured_ip=None
+          if configured_ip is not None:
+              names=[wp_host]
+              try: names.append(socket.gethostbyaddr(str(configured_ip))[0].rstrip('.'))
+              except OSError: pass
+              try:
+                  probe=subprocess.run(['openssl','s_client','-starttls','ftp','-connect',f'{url.hostname}:{url.port or 21}','-showcerts'],input=b'',capture_output=True,timeout=12)
+                  cert=re.search(rb'-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----',probe.stdout,re.S)
+                  if cert:
+                      san=subprocess.run(['openssl','x509','-noout','-ext','subjectAltName'],input=cert.group(),capture_output=True,timeout=5)
+                      names.extend(re.findall(r'DNS:([a-zA-Z0-9.-]+)',san.stdout.decode(errors='replace')))
+              except (OSError,subprocess.TimeoutExpired): pass
+              conn=None
+              for name in dict.fromkeys(names):
+                  try:
+                      if str(configured_ip) not in {info[4][0] for info in socket.getaddrinfo(name,None)}: continue
+                      candidate=ftplib.FTP_TLS(context=ssl.create_default_context(),timeout=30)
+                      candidate.connect(url.hostname,url.port or 21)
+                      candidate.host=name
+                      candidate.auth()
+                      conn=candidate
+                      print('Verified TLS with DNS name resolving to configured FTP IP.')
+                      break
+                  except (OSError,ftplib.Error): 
+                      try: candidate.close()
+                      except Exception: pass
+              if conn is None: raise SystemExit('FTP certificate has no verified DNS name matching configured IP')
+          else:
+              conn=ftplib.FTP_TLS(context=ssl.create_default_context(),timeout=30)
+              conn.connect(url.hostname,url.port or 21)
+              conn.auth()
+          conn.login(os.environ['FTP_USERNAME'],os.environ['FTP_PASSWORD'])
+
+
+          conn.prot_p()
+          seen={}
+          try:
+              for base in ['/esc-agent-debug/live/'+start.date().isoformat(),'/home/'+os.environ['FTP_USERNAME']+'/esc-agent-debug/live/'+start.date().isoformat(),'/domains/'+wp_host+'/public_html/wp-content/esc-agent-debug/live/'+start.date().isoformat()]:
+                  try: entries=list(conn.mlsd(base))
+                  except ftplib.error_perm: continue
+                  for name,facts in entries:
+                      if not re.fullmatch(r'req_[0-9a-f]{24}\.jsonl',name) or facts.get('type')!='file': continue
+                      mt=facts.get('modify','')
+                      if mt and mt[:14] < (start-datetime.timedelta(minutes=1)).strftime('%Y%m%d%H%M%S'): continue
+                      if int(facts.get('size','0'))>2000000: continue
+                      buf=io.BytesIO(); conn.retrbinary('RETR '+base+'/'+name,buf.write)
+                      try: rows=[json.loads(l) for l in buf.getvalue().splitlines() if l]
+                      except ValueError: continue
+                      label=ids.get(rows[0].get('session_id_hash')) if rows else None
+                      if not label or label in seen: continue
+                      seen[label]=rows
+                      for ev in rows:
+                          if ev.get('event') in ('llm_response','plan_rejected','plan_validated','llm_failover','llm2_completed','llm2_failed','request_end'):
+                              print('TRACE',label,json.dumps({k:ev[k] for k in ['event','stage','provider','model','status','result','reason','detail','http_status','error_type','latency_ms','duration_ms','code','skill','action','attempt'] if k in ev},ensure_ascii=True),flush=True)
+          finally: conn.quit()
+          cf_count=0
+          for label in ('cta','manufacturing','greeting'):
+              rows=seen.get(label,[])
+              if not rows:
+                  errors.append(label+' no fresh trace (cache or missing telemetry)')
+                  continue
+              if not any(e.get('event')=='plan_validated' for e in rows): errors.append(label+' no validated plan')
+              if not any(e.get('event')=='llm2_completed' and e.get('result')=='success' for e in rows): errors.append(label+' missing successful LLM2')
+              if any(e.get('event')=='plan_validated' and e.get('provider')=='cloudflare' for e in rows): cf_count+=1
+          print('CLOUDFLARE_VALIDATED',cf_count,'MATCHED',sorted(seen),'ERRORS',errors,flush=True)
+          # Delete only synthetic QA chat records; leave customer records untouched.
+          for label in ('cta','manufacturing','greeting'):
+              try:
+                  req=urllib.request.Request('https://'+wp_host+'/wp-json/esc/v1/clear-chat-history?'+urllib.parse.urlencode({'sessionId':'qa_planner_'+run+'_'+label}),headers={'Accept':'application/json'},method='POST')
+                  with urllib.request.urlopen(req,timeout=15) as response: print('QA_CLEANUP',label,response.status)
+              except Exception as e: print('QA_CLEANUP',label,type(e).__name__)
+          if errors: raise SystemExit(1)
+          print('BLUESEA_PLANNER_PUBLIC_PASS',flush=True)
+          PY

@@ -1,0 +1,20 @@
+name: Blue Sea Cloudflare planner contract QA
+on:
+  push:
+    branches: [main]
+    paths: [".github/workflows/blue-sea-cloudflare-planner-qa.yml"]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ngocnhanvo/xuongmunonbaohiem-php
+          ref: e9af4d2cc20c6f3c312f683652ee839bf6de48e3
+          token: ${{ secrets.SOURCE_REPO_PAT }}
+          persist-credentials: false
+      - name: Regression against existing implementation
+        run: php wp-content/mu-plugins/esc-agent/tests/cloudflare-planner-wire.php

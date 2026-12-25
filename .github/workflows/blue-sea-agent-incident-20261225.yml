@@ -1,0 +1,110 @@
+name: Blue Sea read-only agent incident 2026-12-25
+on:
+  push:
+    branches: [main]
+    paths: [".github/workflows/blue-sea-agent-incident-20261225.yml"]
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - name: Inspect bounded incident telemetry without changing production
+        shell: bash
+        env:
+          ENV_FILE: ${{ secrets.ENV_FILE }}
+          FTP_SERVER: ${{ secrets.FTP_SERVER }}
+          FTP_USERNAME: ${{ secrets.FTP_USERNAME }}
+          FTP_PASSWORD: ${{ secrets.FTP_PASSWORD }}
+        run: |
+          python3 - <<'PY'
+          import os, ssl, ftplib, io, pathlib, urllib.parse, urllib.request, json, socket, ipaddress, subprocess, re
+          wp_host = 'admin.xuongmunonbaohiem.com'
+          urls = [line.strip().removeprefix('export ').strip().partition('=')[2].strip().strip("'\"") for line in os.environ['ENV_FILE'].splitlines() if line.strip().removeprefix('export ').strip().startswith('WC_URL=')]
+          if len(urls)!=1: raise SystemExit('WC_URL missing or duplicated')
+          p=urllib.parse.urlsplit(urls[0])
+          if p.scheme!='https' or p.hostname!=wp_host or p.username or p.password or p.port not in (None,443) or p.path not in ('','/') or p.query or p.fragment: raise SystemExit('Configured WordPress host differs from requested project')
+          server=os.environ['FTP_SERVER'].strip()
+          url=urllib.parse.urlsplit(server if '://' in server else 'ftp://'+server)
+          if not url.hostname or url.username or url.password or url.path not in ('','/'): raise SystemExit('Invalid FTP server configuration')
+          # An IP configured for FTP cannot match a DNS-only certificate. Discover
+          # a forward-confirmed hostname, then use the original IP and validate TLS
+          # against that hostname. Never transmit credentials on the discovery socket.
+          tls_name=url.hostname
+          try: configured_ip=ipaddress.ip_address(url.hostname)
+          except ValueError: configured_ip=None
+          if configured_ip is not None:
+              names=[wp_host]
+              try: names.append(socket.gethostbyaddr(str(configured_ip))[0].rstrip('.'))
+              except OSError: pass
+              try:
+                  probe=subprocess.run(['openssl','s_client','-starttls','ftp','-connect',f'{url.hostname}:{url.port or 21}','-showcerts'],input=b'',capture_output=True,timeout=12)
+                  cert=re.search(rb'-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----',probe.stdout,re.S)
+                  if cert:
+                      san=subprocess.run(['openssl','x509','-noout','-ext','subjectAltName'],input=cert.group(),capture_output=True,timeout=5)
+                      names.extend(re.findall(r'DNS:([a-zA-Z0-9.-]+)',san.stdout.decode(errors='replace')))
+              except (OSError,subprocess.TimeoutExpired): pass
+              conn=None
+              for name in dict.fromkeys(names):
+                  try:
+                      if str(configured_ip) not in {info[4][0] for info in socket.getaddrinfo(name,None)}: continue
+                      candidate=ftplib.FTP_TLS(context=ssl.create_default_context(),timeout=30)
+                      candidate.connect(url.hostname,url.port or 21)
+                      candidate.host=name
+                      candidate.auth()
+                      conn=candidate
+                      print('Verified TLS with DNS name resolving to configured FTP IP.')
+                      break
+                  except (OSError,ftplib.Error): 
+                      try: candidate.close()
+                      except Exception: pass
+              if conn is None: raise SystemExit('FTP certificate has no verified DNS name matching configured IP')
+          else:
+              conn=ftplib.FTP_TLS(context=ssl.create_default_context(),timeout=30)
+              conn.connect(url.hostname,url.port or 21)
+              conn.auth()
+          conn.login(os.environ['FTP_USERNAME'],os.environ['FTP_PASSWORD'])
+
+          conn.prot_p()
+          day='2026-12-25'
+          seen=set()
+          hits=0
+          examined=0
+          # The reported event was near 06:52 UTC. Include preceding CTA rollout minutes.
+          lower='20261225064000'
+          upper='20261225065330'
+          allowed_events={'llm_request','llm_response','plan_rejected','plan_validated','llm2_required','llm2_completed','llm2_failed','request_end','provider_skipped','llm_skipped','router_exhausted','planner_failed','llm_route','llm_attempt','llm_failover','request_start'}
+          allowed_keys=('event','stage','provider','model','status','result','reason','http_status','error_type','latency_ms','duration_ms','code','attempt','attempts','prompt_tokens','completion_tokens','total_tokens')
+          def metadata(e):
+              out={}
+              for k in allowed_keys:
+                  v=e.get(k)
+                  if isinstance(v,(int,float,bool)) or isinstance(v,str) and re.fullmatch(r'[A-Za-z0-9_./:@+ -]{1,100}',v):
+                      out[k]=v
+              # Plan schema error path only, never arbitrary response text.
+              if e.get('event')=='plan_rejected' and isinstance(e.get('detail'),str) and re.fullmatch(r'[a-z0-9_:.-]{1,100}',e['detail']):
+                  out['detail']=e['detail']
+              return out
+          try:
+              for base in ['/esc-agent-debug/live/'+day,'/home/'+os.environ['FTP_USERNAME']+'/esc-agent-debug/live/'+day,'/domains/'+wp_host+'/public_html/wp-content/esc-agent-debug/live/'+day]:
+                  try: entries=list(conn.mlsd(base))
+                  except ftplib.error_perm: continue
+                  for name,facts in entries:
+                      if not re.fullmatch(r'req_[0-9a-f]{24}\.jsonl',name) or facts.get('type')!='file' or name in seen: continue
+                      mt=facts.get('modify','')[:14]
+                      if not mt or not lower <= mt <= upper: continue
+                      if int(facts.get('size','0')) > 2000000: continue
+                      seen.add(name)
+                      b=io.BytesIO(); conn.retrbinary('RETR '+base+'/'+name,b.write)
+                      try: rows=[json.loads(l) for l in b.getvalue().splitlines() if l]
+                      except ValueError: continue
+                      examined+=1
+                      if not any(e.get('event')=='request_end' and e.get('result')!='success' for e in rows) and not any(e.get('event')=='plan_rejected' for e in rows): continue
+                      hits+=1
+                      print('INCIDENT',hits,'mtime_utc',mt)
+                      for ev in rows:
+                          if ev.get('event') in allowed_events: print('TRACE',json.dumps(metadata(ev),ensure_ascii=True))
+              print('SCANNED',examined,'MATCHED',hits)
+          finally: conn.quit()
+          PY

@@ -27,7 +27,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: ngocnhanvo/xuongmunonbaohiem-php
-          ref: 8029800e555e79683d99af832c7c27b688c10dc4
+          ref: 735c4094477bef03de5dcea72874301fc74f7896
           token: ${{ secrets.SOURCE_REPO_PAT }}
           path: source
           persist-credentials: false
@@ -35,7 +35,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git -C source rev-parse HEAD)" = "8029800e555e79683d99af832c7c27b688c10dc4"
+          test "$(git -C source rev-parse HEAD)" = "735c4094477bef03de5dcea72874301fc74f7896"
           if ! php -r 'exit(class_exists("SQLite3") ? 0 : 1);'; then sudo apt-get update -qq; sudo apt-get install -y -qq php-sqlite3; fi
           if ! php -r 'exit(class_exists("mysqli") ? 0 : 1);'; then sudo apt-get update -qq; sudo apt-get install -y -qq php-mysql; fi
           cd source

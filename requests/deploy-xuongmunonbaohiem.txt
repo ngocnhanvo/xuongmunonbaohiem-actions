@@ -1,2 +1,2 @@
-Blue Sea chat skeleton, multiline input and guarded SSE
-source=6785fbddbf20554fae002ccb4dc95a8c21f71a13
+Blue Sea customer starter CTAs and resizable chat panel
+source=f659c399ab929588f47bd425369564d0ca7c3dbc

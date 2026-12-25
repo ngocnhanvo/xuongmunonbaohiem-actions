@@ -1,0 +1,146 @@
+name: Blue Sea starter CTA and chat resize production QA
+on:
+  push:
+    branches: [main]
+    paths: [".github/workflows/blue-sea-chat-cta-resize-qa.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  qa:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 13
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: browser-actions/setup-chrome@v2
+        id: chrome
+        with:
+          chrome-version: stable
+      - run: npm install --no-save --no-package-lock playwright-core@1.58.2
+      - name: Verify new and returning conversations and resize on production
+        env:
+          CHROME_PATH: ${{ steps.chrome.outputs.chrome-path }}
+        run: |
+          node --input-type=module <<'JS'
+          import { chromium } from 'playwright-core';
+          import assert from 'node:assert/strict';
+          import {mkdirSync} from 'node:fs';
+          const site='https://xuongmunonbaohiem.com';
+          const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+          const deadline=Date.now()+420000;
+          let ready=false;
+          while(Date.now()<deadline){
+            try {
+              const r=await fetch(site+'/?qa-chat-cta='+Date.now(),{cache:'no-store',signal:AbortSignal.timeout(12000)});
+              const text=await r.text();
+              const script=await fetch(site+'/agent/window-behavior.js?qa='+Date.now(),{cache:'no-store',signal:AbortSignal.timeout(12000)});
+              const js=await script.text();
+              if(r.ok&&text.includes('id="chat-resize-handle"')&&script.ok&&js.includes('ESC_AGENT_WINDOW_BEHAVIOR')){ready=true;break;}
+            } catch {}
+            await sleep(5000);
+          }
+          assert(ready,'New production build not visible before deadline');
+          mkdirSync('reports',{recursive:true});
+          const browser=await chromium.launch({executablePath:process.env.CHROME_PATH,headless:true,args:['--no-sandbox','--disable-dev-shm-usage']});
+          const labels=['Xem mẫu mũ bảo hiểm','Đặt mũ in logo','Nhận báo giá','Liên hệ tư vấn'];
+          try {
+            for(const width of [390,1440]){
+              const ctx=await browser.newContext({viewport:{width,height:width===390?844:900},isMobile:width===390,hasTouch:width===390});
+              const page=await ctx.newPage();
+              let history=[],rejectClear=false,posts=[];
+              // All request payloads are synthetic. No real model calls or CMS writes.
+              await page.route('**/api/agent/history?*',async route=>{await sleep(400);await route.fulfill({json:history});});
+              await page.route('**/api/agent/history-clear?*',async route=>{
+                if(rejectClear){await route.fulfill({status:502,json:{error:'test'}});return;}
+                history=[];await route.fulfill({json:{success:true}});
+              });
+              await page.route('**/api/agent/progress?*',route=>route.fulfill({json:{}}));
+              await page.route('**/api/agent/chat-stream',async route=>{
+                const body=route.request().postDataJSON();posts.push(body);
+                history=[{sender:'user',message:body.message},{sender:'bot',message:'Đây là phản hồi kiểm thử.'}];
+                await sleep(300);
+                const frame=(event,data)=>'event: '+event+'\ndata: '+JSON.stringify(data)+'\n\n';
+                await route.fulfill({status:200,contentType:'text/event-stream',body:
+                  frame('status',{code:'collecting',text:'Đang thu thập dữ liệu…'})+
+                  frame('delta',{text:'Đây là phản hồi '})+frame('delta',{text:'kiểm thử.'})+
+                  frame('done',{reply:'Đây là phản hồi kiểm thử.',status:'success'})});
+              });
+              await page.goto(site+'/?qa-chat-cta='+width,{waitUntil:'domcontentloaded',timeout:45000});
+              const panel=page.locator('#ai-chat-box'),handle=page.locator('#chat-resize-handle');
+              const starter=page.locator('[data-starter-cta]');
+              await page.locator('#ai-agent-btn').click();
+              await starter.first().waitFor({state:'visible',timeout:10000});
+              assert.deepEqual(await starter.allTextContents(),labels);
+              assert.equal(await starter.count(),4);
+              assert.equal(posts.length,0);
+              await page.screenshot({path:'reports/starter-'+width+'.png'});
+              await starter.nth(1).click();
+              await page.waitForFunction(()=>document.getElementById('send-btn').disabled===false&&document.querySelector('#chat-messages .font-mono'));
+              assert.equal(posts.length,1);
+              assert(posts[0].message.includes('in logo')&&posts[0].message.includes('Quy trình đặt hàng'));
+              assert.equal(await starter.count(),0);
+              assert((await page.locator('#chat-messages').textContent()).includes('Đây là phản hồi kiểm thử.'));
+              await page.locator('#close-chat-btn').click();
+              await page.locator('#ai-agent-btn').click();
+              await page.locator('#chat-messages').getByText('Đây là phản hồi kiểm thử.').waitFor();
+              assert.equal(await starter.count(),0,'Returning history unexpectedly shows starter menu');
+              rejectClear=true;
+              page.once('dialog',d=>d.accept());await page.locator('#clear-chat-btn').click();
+              await page.locator('#chat-messages').getByText('Không thể xóa lịch sử. Vui lòng thử lại sau.').waitFor();
+              assert.equal(await starter.count(),0);
+              rejectClear=false;
+              page.once('dialog',d=>d.accept());await page.locator('#clear-chat-btn').click();
+              await starter.first().waitFor({state:'visible'});
+              assert.equal(await starter.count(),4);
+              if(width===390){
+                assert(!(await handle.isVisible()),'Resize handle should be hidden on compact screen');
+                const rect=await panel.boundingBox(); assert(rect.x>=0&&rect.x+rect.width<=390.5);
+              }else{
+                assert(await handle.isVisible(),'Desktop resize handle missing');
+                await sleep(250);
+                const original=await panel.boundingBox(), grip=await handle.boundingBox();
+                await page.mouse.move(grip.x+grip.width/2,grip.y+grip.height/2);
+                await page.mouse.down();
+                await page.mouse.move(grip.x+grip.width/2-180,grip.y+grip.height/2-100,{steps:12});
+                await page.mouse.up();
+                await sleep(250);
+                const enlarged=await panel.boundingBox();
+                assert(enlarged.width>=original.width+160&&enlarged.height>=original.height+80,JSON.stringify({original,enlarged}));
+                assert(Math.abs(original.x+original.width-enlarged.x-enlarged.width)<3,'Right anchor drift');
+                assert(Math.abs(original.y+original.height-enlarged.y-enlarged.height)<3,'Bottom anchor drift');
+                await page.screenshot({path:'reports/resize-desktop.png'});
+                const header=await page.locator('#chat-header').boundingBox();
+                await page.mouse.move(header.x+header.width/2,header.y+header.height/2);
+                await page.mouse.down();await page.mouse.move(header.x+header.width/2-80,header.y+header.height/2-40,{steps:8});await page.mouse.up();
+                await sleep(250);
+                const moved=await panel.boundingBox();
+                assert(moved.x<enlarged.x-60&&moved.y<enlarged.y-20,'Drag no longer moves panel');
+                assert(Math.abs(moved.width-enlarged.width)<3&&Math.abs(moved.height-enlarged.height)<3,'Drag unexpectedly resized panel');
+                await page.locator('#close-chat-btn').click();
+                await page.setViewportSize({width:900,height:650});
+                await page.locator('#ai-agent-btn').click();
+                await starter.first().waitFor();
+                await sleep(250);
+                const reopened=await panel.boundingBox();
+                assert(reopened.width>=320&&reopened.height>=360&&reopened.x>=9&&reopened.y>=9&&reopened.x+reopened.width<=891&&reopened.y+reopened.height<=641,JSON.stringify(reopened));
+                await page.setViewportSize({width:390,height:844});
+                await sleep(250);
+                assert(!(await handle.isVisible()));
+                assert(await panel.evaluate(el=>el.style.width===''&&el.style.height===''&&el.style.left===''),'Compact reset retained desktop inline geometry');
+                const compact=await panel.boundingBox();assert(compact.x>=0&&compact.x+compact.width<=390.5);
+                console.log('RESIZE_PASS',JSON.stringify({original,enlarged,moved,reopened,compact}));
+              }
+              console.log('CTA_PASS',width,'four CTAs, one POST, returning history hidden, clear success restored menu');
+              await ctx.close();
+            }
+          } finally {await browser.close();}
+          JS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: blue-sea-chat-cta-resize-evidence
+          path: reports/
+          if-no-files-found: ignore
+          retention-days: 7

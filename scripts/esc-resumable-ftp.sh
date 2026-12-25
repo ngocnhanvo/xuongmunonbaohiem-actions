@@ -27,13 +27,15 @@ echo "Remote temporary name is tied to ZIP checksum; existing partial upload can
 # the full SHA-256, protecting against an incomplete or mismatched FTP upload.
 set +e
 timeout --signal=TERM --kill-after=10s 240s \
-  lftp -u "$FTP_USERNAME","$FTP_PASSWORD" "ftp://$FTP_SERVER" <<LFTP
+  lftp -u "$FTP_USERNAME","$FTP_PASSWORD" "ftp://${FTP_TLS_HOST:-$FTP_SERVER}" <<LFTP
 set cmd:fail-exit yes
 set net:max-retries 3
 set net:reconnect-interval-base 3
 set net:timeout 25
 set ftp:passive-mode yes
-set ssl:verify-certificate no
+set ftp:ssl-force yes
+set ftp:ssl-protect-data yes
+set ssl:verify-certificate yes
 set xfer:clobber yes
 cd "$ASTRO_FTP_TARGET"
 put -c "$ZIP_PATH" -o "$remote_temp"

@@ -108,6 +108,10 @@ jobs:
         working-directory: source
         run: pnpm install --frozen-lockfile
 
+      - name: Test public Agent branding and existing UI
+        working-directory: source
+        run: pnpm exec vitest run src/lib/blueSeaAgentBranding.test.ts src/astro/components/Tool/ContactWidget.floating-ui.test.ts src/astro/components/Tool/ContactWidget.page-context.test.ts src/astro/components/Tool/ContactWidget.standalone-ui.test.ts
+
       - name: Make .env
         working-directory: source
         shell: bash
@@ -173,16 +177,7 @@ jobs:
           cd ..
           rm -rf dist deploy
 
-      # Preserve the output of a successful build so a transient FTP failure
-      # does not force a second identical Astro build on manual recovery.
-      - name: Archive deployment package for FTP recovery
-        uses: actions/upload-artifact@v4
-        with:
-          name: blue-sea-ftp-package
-          path: source/upload/escvn.zip
-          if-no-files-found: error
-          retention-days: 2
-          compression-level: 0
+      # The deployment archive includes runtime configuration; never attach it to public CI.
 
       - name: Prepare lftp without unnecessary apt index refresh
         shell: bash
@@ -203,6 +198,60 @@ jobs:
           echo "lftp setup completed in ${elapsed}s"
           echo "- lftp setup: ${elapsed}s" >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Verify FTP TLS server identity without credentials
+        shell: bash
+        env:
+          FTP_SERVER: ${{ secrets.FTP_SERVER }}
+        run: |
+          python3 - <<'PY'
+          import os, ssl, ftplib, urllib.parse, socket, ipaddress, subprocess, re
+          wp_host='admin.xuongmunonbaohiem.com'
+          server=os.environ['FTP_SERVER'].strip()
+          url=urllib.parse.urlsplit(server if '://' in server else 'ftp://'+server)
+          if not url.hostname or url.username or url.password or url.path not in ('','/'): raise SystemExit('Invalid FTP server configuration')
+          # An IP configured for FTP cannot match a DNS-only certificate. Discover
+          # a forward-confirmed hostname, then use the original IP and validate TLS
+          # against that hostname. Never transmit credentials on the discovery socket.
+          tls_name=url.hostname
+          try: configured_ip=ipaddress.ip_address(url.hostname)
+          except ValueError: configured_ip=None
+          if configured_ip is not None:
+              names=[wp_host]
+              try: names.append(socket.gethostbyaddr(str(configured_ip))[0].rstrip('.'))
+              except OSError: pass
+              try:
+                  probe=subprocess.run(['openssl','s_client','-starttls','ftp','-connect',f'{url.hostname}:{url.port or 21}','-showcerts'],input=b'',capture_output=True,timeout=12)
+                  cert=re.search(rb'-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----',probe.stdout,re.S)
+                  if cert:
+                      san=subprocess.run(['openssl','x509','-noout','-ext','subjectAltName'],input=cert.group(),capture_output=True,timeout=5)
+                      names.extend(re.findall(r'DNS:([a-zA-Z0-9.-]+)',san.stdout.decode(errors='replace')))
+              except (OSError,subprocess.TimeoutExpired): pass
+              conn=None
+              for name in dict.fromkeys(names):
+                  try:
+                      if str(configured_ip) not in {info[4][0] for info in socket.getaddrinfo(name,None)}: continue
+                      candidate=ftplib.FTP_TLS(context=ssl.create_default_context(),timeout=30)
+                      candidate.connect(url.hostname,url.port or 21)
+                      candidate.host=name
+                      candidate.auth()
+                      conn=candidate
+                      tls_name=name
+                      print('Verified TLS with DNS name resolving to configured FTP IP.')
+                      break
+                  except (OSError,ftplib.Error): 
+                      try: candidate.close()
+                      except Exception: pass
+              if conn is None: raise SystemExit('FTP certificate has no verified DNS name matching configured IP')
+          else:
+              conn=ftplib.FTP_TLS(context=ssl.create_default_context(),timeout=30)
+              conn.connect(url.hostname,url.port or 21)
+              conn.auth()
+          conn.quit()
+          if not re.fullmatch(r'[A-Za-z0-9.-]+',tls_name) or url.port not in (None,21): raise SystemExit('Unsupported FTP endpoint')
+          print('::add-mask::'+tls_name)
+          with open(os.environ['GITHUB_ENV'],'a') as f: f.write('FTP_TLS_HOST='+tls_name+'\n')
+          PY
+
       - name: Resolve Astro FTP target
         id: ftp_target
         shell: bash
@@ -218,17 +267,20 @@ jobs:
           [[ "$url" =~ ^https?://([a-zA-Z0-9.-]+)(:[0-9]+)?/?$ ]] || { echo '::error::Invalid or missing WC_URL_CLIENT in ENV_FILE'; exit 1; }
           host="${BASH_REMATCH[1],,}"
           [[ "$host" == *.* && "$host" != *..* && "$host" =~ ^[a-z0-9.-]+$ ]] || exit 1
+          [[ "$host" == "xuongmunonbaohiem.com" ]] || { echo "::error::Unexpected frontend host"; exit 1; }
           default_dir="/domains/$host/public_html/"
           target="${FTP_ASTRO_DIR:-$default_dir}"
           [[ "$target" =~ ^/[a-zA-Z0-9._/-]+/$ && "$target" != *..* && "$target" != *'//'* ]] || { echo '::error::Unsafe FTP target'; exit 1; }
           echo "Using FTP target: $target (frontend: $host)"
           if [[ "$target" != "$default_dir" ]]; then echo '::warning::Explicit FTP_ASTRO_DIR override in use'; fi
-          lftp -u "$FTP_USERNAME","$FTP_PASSWORD" "ftp://$FTP_SERVER" <<LFTP
+          lftp -u "$FTP_USERNAME","$FTP_PASSWORD" "ftp://$FTP_TLS_HOST" <<LFTP
           set cmd:fail-exit yes
           set net:max-retries 3
           set net:timeout 30
           set ftp:passive-mode yes
-          set ssl:verify-certificate no
+          set ftp:ssl-force yes
+          set ftp:ssl-protect-data yes
+          set ssl:verify-certificate yes
           cd "$target"
           pwd
           bye

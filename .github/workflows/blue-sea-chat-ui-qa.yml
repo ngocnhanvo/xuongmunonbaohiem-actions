@@ -1,0 +1,131 @@
+name: Blue Sea chat interface production acceptance
+on:
+  push:
+    branches: [main]
+    paths: [".github/workflows/blue-sea-chat-ui-qa.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  qa:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 13
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: browser-actions/setup-chrome@v2
+        id: chrome
+        with:
+          chrome-version: stable
+      - run: npm install --no-save --no-package-lock playwright-core@1.58.2
+      - name: Check desktop and mobile chat, local skeleton and actual SSE
+        env:
+          CHROME_PATH: ${{ steps.chrome.outputs.chrome-path }}
+        run: |
+          node --input-type=module <<'JS'
+          import { chromium } from 'playwright-core';
+          import assert from 'node:assert/strict';
+          import { mkdirSync } from 'node:fs';
+          const site='https://xuongmunonbaohiem.com';
+          const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+          // Wait only for the exact deploy to become publicly visible; do not retry failed UI assertions.
+          let ready=false;
+          const deadline=Date.now()+420000;
+          while(Date.now()<deadline) {
+            try {
+              const r=await fetch(site+'/?chat-ui-qa='+Date.now(),{cache:'no-store',signal:AbortSignal.timeout(15000)});
+              const html=await r.text();
+              const probe=await fetch(site+'/api/agent/chat-stream',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}',signal:AbortSignal.timeout(10000)});
+              if(r.ok&&/<textarea[^>]*id="chat-input"/s.test(html)&&probe.status===400&&probe.headers.get('content-type')?.includes('text/event-stream')){ready=true;break;}
+            } catch {}
+            await sleep(5000);
+          }
+          assert(ready,'New production chat markup/API readiness not observed');
+          mkdirSync('reports',{recursive:true});
+          const browser=await chromium.launch({executablePath:process.env.CHROME_PATH,headless:true,args:['--no-sandbox','--disable-dev-shm-usage']});
+          let sessionId='';
+          try {
+            for(const width of [390,1440]){
+              const ctx=await browser.newContext({viewport:{width,height:width===390?844:900},isMobile:width===390,hasTouch:width===390});
+              const page=await ctx.newPage();
+              let posts=0,contentType='';
+              page.on('request',r=>{if(r.url()===site+'/api/agent/chat-stream'&&r.method()==='POST'){posts++;sessionId=r.postDataJSON().sessionId;}});
+              page.on('response',r=>{if(r.url()===site+'/api/agent/chat-stream')contentType=r.headers()['content-type']||'';});
+              await page.route('**/api/agent/history?*',async route=>{
+                await sleep(1700);
+                await route.fulfill({json:[]});
+              });
+              await page.route('**/api/agent/history-clear?*',async route=>{
+                await sleep(900);
+                await route.fulfill({json:{success:true}});
+              });
+              await page.goto(site+'/?chat-ui-qa='+width,{waitUntil:'domcontentloaded',timeout:45000});
+              const launch=page.locator('#ai-agent-btn'),input=page.locator('#chat-input'),send=page.locator('#send-btn');
+              await launch.click();
+              await page.locator('[data-chat-history-skeleton]').waitFor({state:'visible',timeout:5000});
+              assert(await page.locator('#page-nav-indicator').evaluate(el=>el.classList.contains('hidden')),'Global page loading visible during history');
+              assert(await send.isDisabled(),'Send enabled before history arrives');
+              await page.screenshot({path:'reports/skeleton-'+width+'.png'});
+              await page.locator('[data-chat-history-skeleton]').waitFor({state:'detached',timeout:10000});
+              assert(await send.isEnabled());
+              const original=await input.evaluate(el=>el.getBoundingClientRect().height);
+              await input.fill(('Nội dung tin nhắn dài để kiểm tra ô nhập tự mở rộng. ').repeat(14));
+              await page.waitForFunction(()=>document.getElementById('chat-input').getBoundingClientRect().height>=100);
+              const grown=await input.evaluate(el=>({height:el.getBoundingClientRect().height,overflow:getComputedStyle(el).overflowY,scroll:el.scrollHeight}));
+              assert(grown.height>original&&grown.height<=113&&grown.overflow==='auto'&&grown.scroll>grown.height,JSON.stringify(grown));
+              await page.screenshot({path:'reports/textarea-'+width+'.png'});
+              await input.fill('dòng một');
+              await input.press('End');
+              await input.press('Shift+Enter');
+              await input.type('dòng hai');
+              assert((await input.inputValue()).includes('\n'),'Shift+Enter should add newline');
+              assert.equal(posts,0);
+              await input.fill('');
+              await page.waitForFunction(()=>document.getElementById('chat-input').getBoundingClientRect().height<65);
+              page.once('dialog',dialog=>dialog.accept());
+              await page.locator('#clear-chat-btn').click();
+              await page.locator('[data-chat-history-skeleton]').waitFor({state:'visible',timeout:5000});
+              assert(await page.locator('#page-nav-indicator').evaluate(el=>el.classList.contains('hidden')));
+              await page.locator('[data-chat-history-skeleton]').waitFor({state:'detached',timeout:10000});
+              console.log('UI_PASS',width,original,grown);
+              if(width===1440){
+                await page.evaluate(()=>{
+                  window.__chatStages=[];window.__chatStream=false;
+                  new MutationObserver(records=>{
+                    for(const record of records) for(const node of record.addedNodes) if(node instanceof HTMLElement){
+                      if(node.matches('[data-agent-status]'))window.__chatStages.push(node.textContent);
+                      if(node.matches('[data-stream-text]'))window.__chatStream=true;
+                    }
+                  }).observe(document.getElementById('chat-messages'),{childList:true,subtree:true});
+                });
+                await input.fill('quy trình sản xuất mũ bảo hiểm như thế nào');
+                await input.press('Enter');
+                await page.locator('[data-agent-status]').waitFor({state:'visible',timeout:5000});
+                await page.screenshot({path:'reports/chat-progress.png'});
+                await page.waitForFunction(()=>document.getElementById('send-btn').disabled===false && document.querySelector('#chat-messages .font-mono'), {timeout:160000});
+                const report=await page.evaluate(()=>({stages:window.__chatStages,reveal:window.__chatStream,text:document.getElementById('chat-messages').textContent}));
+                assert.equal(posts,1,'Only one Agent POST');
+                assert(contentType.includes('text/event-stream'),contentType);
+                assert(report.reveal,'No streamed text revealed');
+                assert(report.stages.some(s=>s.includes('thu thập dữ liệu'))||report.stages.some(s=>s.includes('soạn câu trả lời')),JSON.stringify(report.stages));
+                assert(/nhựa|ABS|EPS|ép khuôn|vỏ mũ|vỏ nón/i.test(report.text),'Manufacturing response missing evidence');
+                await page.screenshot({path:'reports/chat-final.png'});
+                console.log('CHAT_SSE_UI_PASS',JSON.stringify({posts,contentType,stages:report.stages,reveal:report.reveal}));
+                // The real public session is a synthetic test, not a customer conversation.
+                await page.unroute('**/api/agent/history-clear?*');
+                const clear=await page.request.get(site+'/api/agent/history-clear?sessionId='+encodeURIComponent(sessionId));
+                assert(clear.ok(),'QA session cleanup failed');
+              }
+              await ctx.close();
+            }
+          } finally { await browser.close(); }
+          JS
+      - name: Upload non-private UI evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: blue-sea-chat-ui-evidence
+          path: reports/
+          if-no-files-found: ignore
+          retention-days: 7

@@ -27,7 +27,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: ngocnhanvo/xuongmunonbaohiem-php
-          ref: 727d15c4cb697a445c4db8f3d0d91fc58f36900e
+          ref: d2cd9ce915cc295dd312521abb6b405150b5d79f
           token: ${{ secrets.SOURCE_REPO_PAT }}
           path: source
           persist-credentials: false
@@ -35,7 +35,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git -C source rev-parse HEAD)" = "727d15c4cb697a445c4db8f3d0d91fc58f36900e"
+          test "$(git -C source rev-parse HEAD)" = "d2cd9ce915cc295dd312521abb6b405150b5d79f"
           if ! php -r 'exit(class_exists("SQLite3") ? 0 : 1);'; then sudo apt-get update -qq; sudo apt-get install -y -qq php-sqlite3; fi
           if ! php -r 'exit(class_exists("mysqli") ? 0 : 1);'; then sudo apt-get update -qq; sudo apt-get install -y -qq php-mysql; fi
           cd source
@@ -49,6 +49,7 @@ jobs:
           php "$guard" prepare
           seq 1 20 | xargs -P20 -I{} php "$guard" concurrent {}
           php "$guard" verify
+          php "$d/esc-agent/tests/bluesea-guard-admin-bootstrap.php"
       - name: Scoped TLS release, readback and rollback on failure
         shell: bash
         env:
@@ -64,7 +65,7 @@ jobs:
           if len(urls)!=1: raise SystemExit('WC_URL missing or duplicated')
           p=urllib.parse.urlsplit(urls[0])
           if p.scheme!='https' or p.hostname!=wp_host or p.username or p.password or p.port not in (None,443) or p.path not in ('','/') or p.query or p.fragment: raise SystemExit('Configured WordPress host differs from requested project')
-          files=["esc-agent/src/Core/PublicChatGuard.php","esc-agent/src/Core/BlueSeaAgentSettings.php","esc-agent/src/Core/LlmProviderConfig.php","esc-agent/src/Core/OpenAICompatibleProviderClient.php","esc-agent/src/Core/RagIndex.php","esc-agent/src/Core/ConversationAudit.php","esc-agent/src/Core/Planner.php","esc-agent/src/Core/AgentSynthesisPrompt.php","esc-agent/src/Core/TelemetryPlanner.php","esc-agent/src/Core/Context.php","esc-agent/src/Core/Agent.php","esc-agent.php","bluesea-ai-key-vault.php","bluesea-ai-llm-manager.php","bluesea-ai-admin-runtime.php","bluesea-ai-menu-compat.php","bluesea-agent-public-settings.php","bluesea-agent-conversations.php","esc-ai-admin-agent.php","esc-ai-connector.php","esc-zz-agent-rag.php"]
+          files=["bluesea-agent-public-settings.php","bluesea-agent-conversations.php","esc-agent.php"]
           root=pathlib.Path('source/wp-content/mu-plugins')
           target='/domains/'+wp_host+'/public_html/wp-content/mu-plugins'
           server=os.environ['FTP_SERVER'].strip()
@@ -123,7 +124,7 @@ jobs:
               if read(name)!=data: raise RuntimeError('Remote readback mismatch: '+name)
           originals={f:read(f) for f in files}
           # Existing core files must be backed up before any write. New files may be absent.
-          for f in ['esc-agent.php','esc-agent/src/Core/Planner.php','esc-agent/src/Core/Agent.php','esc-agent/src/Core/LlmProviderConfig.php']:
+          for f in files:
               if not originals[f]: raise RuntimeError('Existing runtime not found: '+f)
           changed=[]
           try:

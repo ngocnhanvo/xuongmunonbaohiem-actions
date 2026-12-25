@@ -17,7 +17,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: ngocnhanvo/xuongmunonbaohiem-php
-          ref: 207fbd591defe8e7af20aa4186a7427d08414a9a
+          ref: 404e7af09ca054732f2a7da62ba2bdd5dea32e91
           token: ${{ secrets.SOURCE_REPO_PAT }}
           path: source
           persist-credentials: false
@@ -25,7 +25,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git -C source rev-parse HEAD)" = "207fbd591defe8e7af20aa4186a7427d08414a9a"
+          test "$(git -C source rev-parse HEAD)" = "404e7af09ca054732f2a7da62ba2bdd5dea32e91"
           if ! php -r 'exit(class_exists("SQLite3") ? 0 : 1);'; then sudo apt-get update -qq; sudo apt-get install -y -qq php-sqlite3; fi
           cd source
           d=wp-content/mu-plugins
